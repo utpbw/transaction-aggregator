@@ -7,6 +7,7 @@ import org.springframework.http.HttpMethod;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.client.HttpStatusCodeException;
 import org.springframework.web.client.RestTemplate;
 
 import java.util.ArrayList;
@@ -20,24 +21,36 @@ public class Application {
 
     private static final String SERVER_1 = "http://localhost:8888";
     private static final String SERVER_2 = "http://localhost:8889";
+    private static final int MAX_RETRIES = 5;
 
     private final RestTemplate restTemplate = new RestTemplate();
 
     /** Fetches transactions for the given account from both data servers, merges, and sorts by timestamp descending. */
     @GetMapping("/aggregate")
     public List<Transaction> aggregate(@RequestParam String account) {
-        var url = "/transactions?account=" + account;
-        var type = new ParameterizedTypeReference<List<Transaction>>() {};
+        var list1 = fetchWithRetry(SERVER_1 + "/transactions?account=" + account);
+        var list2 = fetchWithRetry(SERVER_2 + "/transactions?account=" + account);
 
-        var resp1 = restTemplate.exchange(SERVER_1 + url, HttpMethod.GET, null, type);
-        var resp2 = restTemplate.exchange(SERVER_2 + url, HttpMethod.GET, null, type);
-
-        var combined = new ArrayList<Transaction>();
-        if (resp1.getBody() != null) combined.addAll(resp1.getBody());
-        if (resp2.getBody() != null) combined.addAll(resp2.getBody());
-
+        var combined = new ArrayList<Transaction>(list1);
+        combined.addAll(list2);
         combined.sort(Comparator.comparing(Transaction::getTimestamp).reversed());
         return combined;
+    }
+
+    /** Retries the GET request up to MAX_RETRIES times when the server responds with 529 or 503. */
+    private List<Transaction> fetchWithRetry(String url) {
+        var type = new ParameterizedTypeReference<List<Transaction>>() {};
+        for (int attempt = 0; attempt < MAX_RETRIES; attempt++) {
+            try {
+                var response = restTemplate.exchange(url, HttpMethod.GET, null, type);
+                return response.getBody() != null ? response.getBody() : List.of();
+            } catch (HttpStatusCodeException e) {
+                int code = e.getStatusCode().value();
+                if (code == 503 || code == 529) continue;
+                throw e;
+            }
+        }
+        return List.of();
     }
 
     public static void main(String[] args) {
