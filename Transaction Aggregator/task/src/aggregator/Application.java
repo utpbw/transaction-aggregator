@@ -2,6 +2,8 @@ package aggregator;
 
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.cache.annotation.Cacheable;
+import org.springframework.cache.annotation.EnableCaching;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.HttpMethod;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -13,10 +15,12 @@ import org.springframework.web.client.RestTemplate;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 
 /** Entry point and REST controller for the transaction aggregator service. */
 @SpringBootApplication
 @RestController
+@EnableCaching
 public class Application {
 
     private static final String SERVER_1 = "http://localhost:8888";
@@ -25,14 +29,24 @@ public class Application {
 
     private final RestTemplate restTemplate = new RestTemplate();
 
-    /** Fetches transactions for the given account from both data servers, merges, and sorts by timestamp descending. */
+    /**
+     * Fetches transactions for the given account from both data servers, merges, and sorts by timestamp descending.
+     * Results are cached so slow or repeated requests are served instantly after the first fetch.
+     */
     @GetMapping("/aggregate")
+    @Cacheable("transactions")
     public List<Transaction> aggregate(@RequestParam String account) {
-        var list1 = fetchWithRetry(SERVER_1 + "/transactions?account=" + account);
-        var list2 = fetchWithRetry(SERVER_2 + "/transactions?account=" + account);
+        var url1 = SERVER_1 + "/transactions?account=" + account;
+        var url2 = SERVER_2 + "/transactions?account=" + account;
 
-        var combined = new ArrayList<Transaction>(list1);
-        combined.addAll(list2);
+        var future1 = CompletableFuture.supplyAsync(() -> fetchWithRetry(url1));
+        var future2 = CompletableFuture.supplyAsync(() -> fetchWithRetry(url2));
+
+        CompletableFuture.allOf(future1, future2).join();
+
+        var combined = new ArrayList<Transaction>();
+        combined.addAll(future1.join());
+        combined.addAll(future2.join());
         combined.sort(Comparator.comparing(Transaction::getTimestamp).reversed());
         return combined;
     }
